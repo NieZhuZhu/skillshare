@@ -16,6 +16,8 @@ import (
 
 	"skillshare/internal/gitenv"
 	"skillshare/internal/opencode"
+	"skillshare/internal/sourcewalk"
+	"skillshare/internal/utils"
 )
 
 // ErrCLIMissing marks the one host failure fixed by installing something rather than
@@ -230,7 +232,7 @@ func parseInventory(target string, data []byte, project string) ([]Installed, er
 			if project == "" && item.Scope != "user" {
 				continue
 			}
-			if project != "" && (item.Scope != "project" || filepath.Clean(item.ProjectPath) != filepath.Clean(project)) {
+			if project != "" && (item.Scope != "project" || !sameProjectPath(item.ProjectPath, project)) {
 				continue
 			}
 		}
@@ -240,6 +242,28 @@ func parseInventory(target string, data []byte, project string) ([]Installed, er
 		filtered = append(filtered, item)
 	}
 	return filtered, nil
+}
+
+// sameProjectPath reports whether a Claude inventory entry's projectPath names
+// the same project directory as project, resolving symlinks (and Windows
+// junctions) on both paths so a project reached through a symlink matches the
+// real path Claude Code records.
+func sameProjectPath(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if utils.PathsEqual(filepath.Clean(a), filepath.Clean(b)) {
+		return true
+	}
+	if !filepath.IsAbs(a) || !filepath.IsAbs(b) {
+		return false
+	}
+	if aInfo, aErr := os.Stat(a); aErr == nil {
+		if bInfo, bErr := os.Stat(b); bErr == nil && os.SameFile(aInfo, bInfo) {
+			return true
+		}
+	}
+	return utils.PathsEqual(sourcewalk.Canonical(a), sourcewalk.Canonical(b))
 }
 
 func validID(id string) bool {

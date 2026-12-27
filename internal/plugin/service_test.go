@@ -70,6 +70,144 @@ func TestClaudeInventoryIgnoresOtherScopesBeforeValidating(t *testing.T) {
 	}
 }
 
+func TestClaudeInventoryMatchesSymlinkedProjectPath(t *testing.T) {
+	base := t.TempDir()
+	realCode := filepath.Join(base, "disk", "code")
+	realProj := filepath.Join(realCode, "proj")
+	otherProj := filepath.Join(realCode, "other")
+	for _, dir := range []string{realProj, otherProj} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	linkA := filepath.Join(base, "link-a")
+	linkB := filepath.Join(base, "link-b")
+	for _, link := range []string{linkA, linkB} {
+		if err := os.Symlink(realCode, link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	linkedProjA := filepath.Join(linkA, "proj")
+	linkedProjB := filepath.Join(linkB, "proj")
+
+	// Move cwd into the project so empty or relative projectPath values cannot
+	// accidentally match via process cwd.
+	t.Chdir(realProj)
+
+	entries := []Installed{
+		{ID: "from-real@market", Scope: "project", ProjectPath: realProj},
+		{ID: "from-link-b@market", Scope: "project", ProjectPath: linkedProjB},
+		{ID: "other-proj@market", Scope: "project", ProjectPath: otherProj},
+		{ID: "user-scoped@market", Scope: "user"},
+		{ID: "empty-path@market", Scope: "project", ProjectPath: ""},
+		{ID: "relative-path@market", Scope: "project", ProjectPath: "."},
+	}
+	data, err := json.Marshal(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, project := range []string{linkedProjA, realProj, linkedProjA + string(filepath.Separator)} {
+		items, err := parseInventory("claude", data, project)
+		if err != nil {
+			t.Fatalf("parseInventory(%q): %v", project, err)
+		}
+		if len(items) != 2 || items[0].ID != "from-real@market" || items[1].ID != "from-link-b@market" {
+			t.Fatalf("parseInventory(%q) = %+v, want only from-real@market and from-link-b@market", project, items)
+		}
+	}
+
+	// Non-existent leaf under a symlinked parent still matches by canonical path.
+	if !sameProjectPath(filepath.Join(realCode, "future"), filepath.Join(linkA, "future")) {
+		t.Fatal("expected missing leaf below symlinked parent to match")
+	}
+
+	// Unsupported identifier in the active symlinked project is still validated.
+	badData, err := json.Marshal([]Installed{
+		{ID: "(suppressed)@skills-dir", Scope: "project", ProjectPath: realProj},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parseInventory("claude", badData, linkedProjA); err == nil {
+		t.Fatal("unsupported identifier in active symlinked project accepted")
+	}
+}
+
+func TestClaudeProjectSyncThroughSymlink(t *testing.T) {
+	base := t.TempDir()
+	realCode := filepath.Join(base, "disk", "code")
+	realProj := filepath.Join(realCode, "proj")
+	if err := os.MkdirAll(filepath.Join(realProj, ".skillshare"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkCode := filepath.Join(base, "code")
+	if err := os.Symlink(realCode, linkCode); err != nil {
+		t.Fatal(err)
+	}
+	linkedProj := filepath.Join(linkCode, "proj")
+
+	agents := &fakeAgents{version: "1.0.0"}
+	s := agents.service(t)
+	s.ProjectRoot = linkedProj
+	s.ConfigPath = filepath.Join(linkedProj, ".skillshare", "config.yaml")
+	if err := os.WriteFile(s.ConfigPath, []byte("targets: []\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate Claude Code resolving symlinks on cwd when recording projectPath.
+	baseRun := s.Run
+	s.Run = func(ctx context.Context, dir string, env []string, bin string, args ...string) ([]byte, error) {
+		if bin == "claude" {
+			if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+				dir = resolved
+			}
+		}
+		return baseRun(ctx, dir, env, bin, args...)
+	}
+
+	source := fixture(t)
+	applyPluginRequest(t, s, Request{Action: "add", Source: source, Targets: []string{"claude"}})
+
+	// Subsequent sync sees the installed plugin and makes no changes.
+	plan, err := s.Preview(context.Background(), Request{Action: "sync", Targets: []string{"claude"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Changes) != 1 || plan.Changes[0].Action != "noop" {
+		t.Fatalf("sync after add = %+v, want noop", plan.Changes)
+	}
+
+	// Inventory reports the installed plugin for the symlinked project.
+	inv, err := s.Inventory(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	for _, h := range inv.Hosts {
+		if h.Target == "claude" && len(h.Installed) == 1 && h.Installed[0].Scope == "project" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("claude host missing installed project plugin: %+v", inv.Hosts)
+	}
+
+	// Update and remove also verify cleanly against Claude's resolved projectPath.
+	bumpDemo(t, source, agents)
+	applyPluginRequest(t, s, Request{Action: "update", Name: "demo", Targets: []string{"claude"}})
+	applyPluginRequest(t, s, Request{Action: "remove", Name: "demo", Targets: []string{"claude"}})
+	inv, err = s.Inventory(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range inv.Hosts {
+		if h.Target == "claude" && len(h.Installed) != 0 {
+			t.Fatalf("claude plugin still listed after remove: %+v", h.Installed)
+		}
+	}
+}
+
 func TestPreviewCancelStaleAndPartialRetry(t *testing.T) {
 	root := fixture(t)
 	home := t.TempDir()
